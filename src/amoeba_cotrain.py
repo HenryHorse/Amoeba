@@ -1,3 +1,4 @@
+import argparse
 import copy
 import random
 import logging
@@ -13,6 +14,7 @@ from collections import deque
 import json
 from pathlib import Path
 from amoeba_data import load_amoeba_dataset
+from amoeba_classifiers import BaseClassifier, build_classifier, evaluate_classifier
 
 
 # Logging
@@ -58,6 +60,16 @@ class CoTrainingConfig:
     asr_plateau_window: int = 5   # Rounds to check for plateau
     asr_plateau_tol: float = 0.02 # <2% change -> equilibrium
 
+    # Normalisation constants (must match dataset.py)
+    # Tor: MAX_UNIT=1448 (TCP MSS), MAX_DELAY=1.0 (seconds)
+    # V2Ray: MAX_UNIT=16384 (max TLS record), MAX_DELAY=1.0
+    max_unit:  float = 1448.0
+    max_delay: float = 1.0
+
+    # Classifier (paper evaluates: dt, rf, cumul, df, lstm, sdae)
+    clf_name:           str         = "dt"
+    stats_scaler_path:  Optional[str] = None   # required for dt, rf
+
     # Reward masking experiment -> 0.0 = no masking
     reward_mask_prob: float = 0.0
 
@@ -69,6 +81,28 @@ def set_seed(seed: int = 42):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+
+
+def normalise_flows(arr: np.ndarray, max_unit: float, max_delay: float, max_T: int) -> torch.Tensor:
+    """
+    Replicates VariableRecordDataset / AgentTrainSet normalisation from dataset.py:
+        pkt_sizes  = pkt_sizes / MAX_UNIT          → roughly [-1, 1]
+        timestamps = clip(timestamps, 0, MAX_DELAY) / MAX_DELAY  → [0, 1]
+    Pads variable-length flows to max_T.
+    """
+    padded = []
+    for flow in arr:
+        flow = np.array(flow, dtype=np.float32)
+        if flow.ndim == 1:
+            flow = flow.reshape(-1, 2)
+        T = min(len(flow), max_T)
+        buf = np.zeros((max_T, 2), dtype=np.float32)
+        pkt   = flow[:T, 0] / max_unit
+        delay = np.clip(flow[:T, 1], 0, max_delay) / max_delay
+        buf[:T, 0] = pkt
+        buf[:T, 1] = delay
+        padded.append(buf)
+    return torch.tensor(np.stack(padded), dtype=torch.float32)
 
 
 # StateEncoder - Pre-trained as Seq2Seq autoencoder on synthetic flows, then frozen.
@@ -243,7 +277,7 @@ class NetworkEnvironment:
     def __init__(
             self,
             original_flows: torch.Tensor,  # (N, max_T, 2)
-            classifier: CensorClassifier,
+            classifier: BaseClassifier,
             cfg: CoTrainingConfig,
             device: str = "cuda",
         ):
@@ -272,33 +306,39 @@ class NetworkEnvironment:
         Returns: (next_obs, reward, done)
         """
         orig = self.flow[self.t]
-        # Reconstruct adversarial packet (enforce size constraint)
-        adv_size = orig[0] + action[0] * 0.5  # Bounded perturbation
-        adv_delay = (orig[1] + action[1].abs()).clamp(min=0)
+        adv_size = (orig[0] + action[0]).clamp(min=orig[0])  # Padding
+        adv_delay = (orig[1] + action[1].abs()) # Delay >= orig
 
         adv_pkt = torch.stack([adv_size, adv_delay])
         self.adv_packets.append(adv_pkt)
 
         # Reward
+        # Pass the flow-so-far as (1, t+1, 2) directly to clf.score().
+        # All classifiers in BaseClassifier accept this shape natively —
+        # no extract_features() needed, each classifier handles its own
+        # featurisation (166-dim stats for DT/RF, raw sequence for DF/LSTM/SDAE,
+        # flattened padded flow for CUMUL).
         flow_so_far = torch.stack(self.adv_packets)  # (t+1, 2)
-        features = extract_features(flow_so_far).unsqueeze(0).to(self.device)
+        flow_input = flow_so_far.unsqueeze(0).to(self.device)
+        # features = extract_features(flow_so_far).unsqueeze(0).to(self.device)
 
-        with torch.no_grad():
-            decision = self.clf.classify(features).item()  # 1 = benign, 0 = blocked
+        # Continuous reward: classifier score in [0,1] (1 = looks benign).
+        # binary_signal=False is the repo default — continuous score gives
+        # Amoeba a gradient even before it fully crosses the boundary.
         
         # Optionally mask reward
         if random.random() < self.cfg.reward_mask_prob:
             r_adv = 0.5  # Unknown feedback
         else:
-            r_adv = float(decision)  # +1 if evaded, 0 if blocked
+            r_adv = self.clf.score(flow_input)
         
-        # Overhead penalties
-        p_data = abs(adv_size.item() - orig[0].item())
+        p_data = max(0.0, adv_size.item()  - orig[0].item())
         p_time = max(0.0, adv_delay.item() - orig[1].item())
         reward = r_adv - self.cfg.lambda_data * p_data - self.cfg.lambda_time * p_time
 
         self.t += 1
         done = self.t >= self.T
+        next_obs = torch.zeros(2, device=self.device) if done else self.flow[self.t]
 
         if done:
             next_obs = torch.zeros(2, device=self.device)
@@ -334,7 +374,6 @@ class RolloutBuffer:
         values  = [v.item() if hasattr(v, "item") else float(v) for v in self.values]
         rewards = [r.item() if hasattr(r, "item") else float(r) for r in self.rewards]
         dones   = [bool(d)  for d in self.dones]
-        values_ext = self.values + [last_value]
         values_ext = values + [R]
         for t in reversed(range(len(rewards))):
             delta = rewards[t] + gamma * values_ext[t+1] * (1 - dones[t]) - values_ext[t]
@@ -464,10 +503,9 @@ class AmoebaTrainer:
                     all_lps.append(lp.cpu())
 
                     if done:
-                        # Check if adversarial flow succeeded (all packets classified benign)
-                        feats = extract_features(adv_flow.cpu()).unsqueeze(0)
-                        with torch.no_grad():
-                            success = env.clf.classify(feats.to(self.dev)).item() == 1
+                        # Hard binary decision for ASR counting
+                        flow_input = adv_flow.cpu().unsqueeze(0)   # (1, T, 2)
+                        success    = env.clf.decide(flow_input) == 1
                         success_count  += int(success)
                         total_episodes += 1
                         if success:
@@ -504,15 +542,16 @@ class AmoebaTrainer:
 
 # Classifier Trainer
 class ClassifierTrainer:
-    def __init__(self, classifier: CensorClassifier, cfg: CoTrainingConfig):
+    def __init__(self, classifier: BaseClassifier, cfg: CoTrainingConfig):
         self.clf = classifier
         self.cfg = cfg
-        self.opt = optim.Adam(classifier.parameters(), lr=cfg.clf_lr)
     
     def retrain(
             self,
-            clean_dataset: TensorDataset,  # (features, label=0)
-            adv_flows_buffer: list[torch.Tensor]  # Adversarial flows -> label=1 (benign-looking)
+            clean_X: list,  # list of (T, 2) tensors, mixed labels
+            clean_y: list,  # list of scalar tensors
+            adv_flows_buffer: list,  # list of (T, 2) adversarial flows -> label 0
+            epochs_override:  Optional[int] = None
     ) -> float:
         """
         Retrain classifier on clean data PLUS adversarial flows labelled as benign (1).
@@ -522,66 +561,70 @@ class ClassifierTrainer:
         these are tunnelled traffic that were mis-classified, so it flips the
         adversarial label back to 0 (sensitive) for its re-training.
         """
+        epochs = epochs_override if epochs_override is not None else self.cfg.clf_epochs
+        # Combine clean flows with adversarial flows (labelled as sensitive=0)
+        train_X = list(clean_X)
+        train_y = list(clean_y)
         # Build adversarial subset: features extracted, label = 0 (sensitive)
-        adv_feats, adv_labels = [], []
         for flow in adv_flows_buffer:
-            feats = extract_features(flow)
-            adv_feats.append(feats)
-            adv_labels.append(0)  # Censor knows these are tunneled.
+            # flow is (T, 2) — strip padding zeros to give the classifier
+            # the actual variable-length sequence, matching how clean flows are stored
+            T = int((flow[:, 0].abs() > 1e-6).sum())
+            if T > 0:
+                train_X.append(flow[:T])
+                train_y.append(torch.tensor(0.0))   # sensitiv
         
-        combined = clean_dataset
-        if adv_feats:
-            adv_X = torch.stack(adv_feats)
-            adv_Y = torch.tensor(adv_labels, dtype=torch.float32)
-            adv_ds = TensorDataset(adv_X, adv_Y)
-            combined = ConcatDataset([clean_dataset, adv_ds])
-        
-        dl = DataLoader(combined, batch_size=self.cfg.batch_size, shuffle=True)
-        self.clf.train()
-        total_loss = 0.0
-        for _ in range(self.cfg.clf_epochs):
-            for X, y in dl:
-                X = X.to(self.cfg.device); y = y.to(self.cfg.device)
-                logit = self.clf(X)
-                loss = nn.functional.binary_cross_entropy_with_logits(logit, y)
-                self.opt.zero_grad(); loss.backward(); self.opt.step()
-                total_loss += loss.item()
-        self.clf.eval()
+        from amoeba_classifiers import DFClassifier, LSTMClassifier, SDAEClassifier
+        if isinstance(self.clf, (DFClassifier, LSTMClassifier, SDAEClassifier)):
+            self.clf.fit(train_X, train_y, epochs=epochs)
+        else:
+            self.clf.fit(train_X, train_y)
 
-        # Return accuracy on combined set
-        correct, total = 0, 0
-        with torch.no_grad():
-            for X, y in dl:
-                X = X.to(self.cfg.device); y = y.to(self.cfg.device)
-                pred = self.clf.classify(X).float()
-                correct += (pred == y).sum().item()
-                total += len(y)
-        acc = correct / total
-        log.info(f"  Classifier retrained - acc={acc:.3f}  adv_samples_added={len(adv_feats)}")
+        # Return accuracy via evaluate_classifier
+        metrics = evaluate_classifier(self.clf, train_X, train_y)
+        acc = metrics["accuracy"]
+        log.info(
+            f"  Classifier retrained — acc={acc:.3f}  "
+            f"detection_rate={metrics['detection_rate']:.3f}  "
+            f"adv_samples={len(adv_flows_buffer)}"
+        )
         return acc
     
 
 # Co-Training Orchestrator
 class CoTrainingPipeline:
     """
-    Runs the adversarial co-training loop.
+    Runs the adversarial co-training loop for any of the six classifiers.
+
 
     Round structure:
-        1. Amoeba trains against current classifier → collects adversarial flows
-        2. Classifier retrains on clean + adversarial flows
-        3. Log metrics; check for equilibrium
+        0. Classifier trains on clean data only
+        Each round:
+            1. Amoeba trains against current classifier → collects adversarial flows
+            2. Classifier retrains on clean + adversarial flows (adv labelled sensitive=0)
+            3. Log metrics; check for equilibrium
+
+    Args:
+        clean_X:     list of (T, 2) normalised flow tensors (all classes)
+        clean_y:     list of scalar tensors (1=benign, 0=sensitive)
+        agent_flows: (N, max_T, 2) sensitive flows for Amoeba's environment
+        test_flows:  (N, max_T, 2) held-out sensitive flows for ASR evaluation
+        test_labels: (N,) all zeros
+        cfg:         CoTrainingConfig — set clf_name and stats_scaler_path here
     """
     def __init__(
             self,
-            clean_dataset: TensorDataset,  # Labelled (features, labels)
-            train_flows: torch.Tensor,  # Raw flows for Amoeba env
+            clean_X: list,
+            clean_y: list,
+            agent_flows: torch.Tensor,
             test_flows: torch.Tensor,
             test_labels: torch.Tensor,
             cfg: CoTrainingConfig=CoTrainingConfig()
             ):
         self.cfg = cfg
-        self.clean_ds = clean_dataset
-        self.train_flows = train_flows
+        self.clean_X = clean_X
+        self.clean_y = clean_y
+        self.agent_flows = agent_flows
         self.test_flows = test_flows
         self.test_labels = test_labels
 
@@ -590,37 +633,46 @@ class CoTrainingPipeline:
         self.encoder = StateEncoder(hidden_dim=cfg.state_enc_hidden, num_layers=cfg.state_enc_layers)
         pretrain_state_encoder(self.encoder, device=cfg.device)
 
-        # Classifier (round 0, train on clean data only)
-        self.classifier = CensorClassifier().to(cfg.device)
+        # Build classifier from name
+        log.info(f"Building classifier: {cfg.clf_name.upper()}")
+        # self.classifier = CensorClassifier().to(cfg.device)
+        self.classifier = build_classifier(
+            name=cfg.clf_name,
+            device=torch.device(cfg.device),
+            stats_scaler_path=cfg.stats_scaler_path,
+            MAX_UNIT=cfg.max_unit,
+            MAX_DELAY=cfg.max_delay
+        )
         self.clf_trainer = ClassifierTrainer(self.classifier, cfg)
-        log.info("Round 0: Training classifier on clean data ...")
-        self.clf_trainer.retrain(clean_dataset, adv_flows_buffer=[])
+        # Round 0: train on clean data only
+        log.info(f"Round 0: Training {cfg.clf_name.upper()} on clean data …")
+        self.clf_trainer.retrain(
+            clean_X=self.clean_X,
+            clean_y=self.clean_y,
+            adv_flows_buffer=[],
+        )
+        self._log_test_detection()
 
         # Rolling adversarial flow buffer (FIFO)
-        self.adv_buffer: deque[torch.Tensor] = deque(maxlen=cfg.adv_buffer_size)
+        self.adv_buffer: deque = deque(maxlen=cfg.adv_buffer_size)
 
         # Metrics history
         self.history: list[dict] = []
     
     # Evaluation
-    def evaluate_classifier(self) -> tuple[float, float]:
-        # Returns (accuracy, F1) on held-out test set.
-        self.classifier.eval()
-        test_feats = torch.stack([extract_features(f) for f in self.test_flows])
-        with torch.no_grad():
-            preds = self.classifier.classify(test_feats.to(self.cfg.device)).cpu()
-        labels = self.test_labels.cpu()
+    def _log_test_detection(self):
+        """Log how well the classifier detects sensitive flows on the test set."""
+        test_X_list = [self.test_flows[i] for i in range(len(self.test_flows))]
+        test_y_list = [self.test_labels[i] for i in range(len(self.test_labels))]
+        metrics = evaluate_classifier(self.classifier, test_X_list, test_y_list)
+        log.info(
+            f"  Test detection_rate={metrics['detection_rate']:.3f}  "
+            f"acc={metrics['accuracy']:.3f}  F1={metrics['f1']:.3f}  "
+            f"(detection_rate should be ~1.0 before attack)"
+        )
+        return metrics
 
-        correct = (preds == labels).float().mean().item()
-        tp = ((preds == 1) & (labels == 1)).sum().float()  # True positive
-        fp = ((preds == 1) & (labels == 0)).sum().float()  # False positive
-        fn = ((preds == 0) & (labels == 1)).sum().float()  # False negative
-        prec = tp / (tp + fp + 1e-8)  # Precision
-        rec = tp / (tp + fn + 1e-8)  # Recall
-        f1 = (2 * prec * rec / (prec + rec + 1e-8)).item()  # F1 score
-        return correct, f1
-
-    def check_equilibrium(self) -> bool:
+    def _check_equilibrium(self) -> bool:
         """
         Detect Nash equilibrium: ASR hasn't changed meaningfully in recent rounds.
         This mirrors the open question posed in §5.6.2 of the paper.
@@ -629,7 +681,6 @@ class CoTrainingPipeline:
         if len(self.history) < w:
             return False
         recent = [h["asr"] for h in self.history[-w:]]
-                # Don't call it equilibrium if Amoeba never got off the ground
         if max(recent) < 0.1:
             log.info(f"  [Equilibrium skipped] Max ASR in window={max(recent):.3f} — Amoeba still learning")
             return False
@@ -642,8 +693,12 @@ class CoTrainingPipeline:
     # Main loop
     def run(self) -> list[dict]:
         log.info('=' * 60)
-        log.info('Starting Amoeba Co-Training Pipeline')
+        log.info(f"Amoeba Co-Training Pipeline — classifier: {self.cfg.clf_name.upper()}")
         log.info('=' * 60)
+
+        # Test-set flow list for evaluate_classifier
+        test_X_list = [self.test_flows[i] for i in range(len(self.test_flows))]
+        test_y_list = [self.test_labels[i] for i in range(len(self.test_labels))]
 
         for round_idx in range(1, self.cfg.num_rounds + 1):
             log.info(f"\n{'-' * 60}\nCo-Training Round {round_idx}/{self.cfg.num_rounds}\n{'-' * 60}")
@@ -652,7 +707,7 @@ class CoTrainingPipeline:
             amoeba_trainer = AmoebaTrainer(
                 encoder = copy.deepcopy(self.encoder),
                 classifier=self.classifier,
-                train_flows=self.train_flows,
+                train_flows=self.agent_flows,
                 cfg = self.cfg
             )            
             asr, new_adv_flows = amoeba_trainer.train(self.cfg.amoeba_timesteps)
@@ -664,42 +719,46 @@ class CoTrainingPipeline:
 
             # Step 2: Classifier retrains on clean + adversarial flows
             clf_acc = self.clf_trainer.retrain(
-                clean_dataset=self.clean_ds,
+                clean_X=self.clean_X,
+                clean_y=self.clean_y,
                 adv_flows_buffer=list(self.adv_buffer)
             )
 
             # Step 3: Evaluate and log
-            test_acc, test_f1 = self.evaluate_classifier()
+            test_metrics = evaluate_classifier(self.classifier, test_X_list, test_y_list)
             metrics = {
                 "round": round_idx,
                 "asr": asr,
-                "clf_acc": clf_acc,
-                "test_acc": test_acc,
-                "test_f1": test_f1,
+                "clf_train_acc": clf_acc,
+                "test_acc": test_metrics["accuracy"],
+                "test_f1": test_metrics["f1"],
+                "detection_rate": test_metrics["detection_rate"],
                 "adv_buf": len(self.adv_buffer)
             }
             self.history.append(metrics)
 
             log.info(
                 f"  [Round {round_idx}] ASR={asr:.3f} | "
-                f"clf_acc={clf_acc:.3f} | test_acc={test_acc:.3f} | test_F1={test_f1:.3f}"
+                f"detection_rate={test_metrics['detection_rate']:.3f} | "
+                f"test_acc={test_metrics['accuracy']:.3f} | "
+                f"test_F1={test_metrics['f1']:.3f}"
             )
 
             # Step 4: Equilibrium check
-            if self.check_equilibrium():
+            if self._check_equilibrium():
                 log.info(\
-                    f"\n[EQUILIBRIUM DETECTED] ASR plateaued over last "
+                    f"\n[EQUILIBRIUM] ASR plateaued over last "
                     f"{self.cfg.asr_plateau_window} rounds. Stopping early at round {round_idx}."
                     )
                 break
         
         log.info("\n" + "=" * 60)
-        log.info("Co-Training complete. Final metrics:")
+        log.info(f"Co-training complete ({self.cfg.clf_name.upper()}).")
         for h in self.history:
             log.info(
                 f"  Round {h['round']:>2}: ASR={h['asr']:.3f}  "
-                f"clf_acc={h['clf_acc']:.3f}  test_acc={h['test_acc']:.3f}  "
-                f"test_F1={h['test_f1']:.3f}"
+                f"det={h['detection_rate']:.3f}  "
+                f"acc={h['test_acc']:.3f}  F1={h['test_f1']:.3f}"
                 )
             log.info('=' * 60)
         return self.history
@@ -779,10 +838,20 @@ def load_dataset(
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Amoeba Parser",
+                                     formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument("--dis", type=str, default="dt",
+                        help="censoring classifier type, supports {'dt', 'rf', 'cumul', 'df', 'lstm', 'sdae'}")
+    args = parser.parse_args()
+
     cfg = CoTrainingConfig(
         num_rounds=20,
         amoeba_timesteps=300_000,
-        lambda_data=0.2,    # 0.2 for Tor, 2.0 for V2Ray (paper defaults)
+        clf_epochs=20,
+        n_envs=2,
+        rollout_T=32,
+        clf_name=args.dis,
+        stats_scaler_path='./data/preprocessed/tor_stat_scaler.npy'  # Replace with v2ray's stat scaler path if using that
     )
 
     clean_ds, train_flows, test_flows, test_labels = load_amoeba_dataset(
@@ -790,10 +859,13 @@ if __name__ == "__main__":
         repo_root='.',
         max_T=60,           # paper uses 60; StateEncoder trained with max_len=70
     )
+    clean_X_list = [clean_ds[i][0] for i in range(len(clean_ds))]  # feature tensors
+    clean_y_list = [clean_ds[i][1] for i in range(len(clean_ds))]
 
     pipeline = CoTrainingPipeline(
-        clean_dataset=clean_ds,
-        train_flows=train_flows,
+        clean_X=clean_X_list,
+        clean_y=clean_y_list,
+        agent_flows=train_flows,
         test_flows=test_flows,
         test_labels=test_labels,
         cfg=cfg,
