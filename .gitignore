@@ -2,3 +2,12 @@
 slurm-script
 *.npy
 __pycache__
+
+# models
+saved_models/cotrain*/
+saved_models/sanity_check*
+
+# logs
+logs/cotrain*/
+logs/sanity_check*
+*.log

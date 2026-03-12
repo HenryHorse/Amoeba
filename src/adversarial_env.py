@@ -250,6 +250,9 @@ class AdvEnv(gym.Env):
         self.last_original_hidden_state = None
         self.truncate_num = 0
 
+    def seed(self, seed=None):
+        return []
+
     def reset(self, mode="train"):
         """
         Important: the observation must be a numpy array
