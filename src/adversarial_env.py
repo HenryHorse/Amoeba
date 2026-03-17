@@ -278,6 +278,9 @@ class AdvEnv(gym.Env):
         state = self.get_encoded_states()
         return state
 
+    def seed(self, seed=None):
+        return []
+
     def render(self, mode="human"):
         raise NotImplementedError
 

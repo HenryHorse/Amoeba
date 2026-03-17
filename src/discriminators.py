@@ -132,7 +132,12 @@ class SkDiscriminator(nn.Module):
         x_len = [X.size(1)]
         stat_X = compute_statistics(X, 1, x_len).numpy()
         normed_stat_X = (stat_X - self.scalar_mean) / (self.scalar_std + 1e-8)
-        pred_y = torch.tensor(self.model.predict(normed_stat_X), device=self.device)
+        # Use predict_proba to give a continuous P(benign) reward signal instead of
+        # a hard 0/1 label.  This prevents the agent from exploiting the binary
+        # threshold with trivially short / truncated flows.
+        pred_y = torch.tensor(
+            self.model.predict_proba(normed_stat_X)[:, 1], device=self.device,
+            dtype=torch.float32)
         return pred_y
 
 
@@ -293,6 +298,60 @@ class SDAE(nn.Module):
         pred = torch.sigmoid(self.classifier(latent_rep)).view(-1)
         recon = self.decoder(latent_rep)
         return pred, recon, padded_x
+
+
+class PrecomputedDiscriminator:
+    """
+    Sklearn-based discriminator for datasets that only have pre-computed
+    feature vectors (e.g. CIC Darknet CSV processed by preprocess_darknet.py).
+
+    Unlike SkDiscriminator / RandomForestDiscriminator, this class expects
+    X to already be a 2-D numpy array of shape (n_samples, n_features) with
+    all normalisation already applied.  No raw-sequence-to-statistics
+    conversion is performed.
+
+    Parameters
+    ----------
+    model_type : {'rf', 'dt'}
+        Which sklearn model to use.
+    model_kwargs : dict, optional
+        Extra kwargs forwarded to the sklearn constructor.
+    """
+
+    def __init__(self, model_type='rf', **model_kwargs):
+        if model_type == 'rf':
+            self.model = RandomForestClassifier(**model_kwargs)
+        elif model_type == 'dt':
+            self.model = DecisionTreeClassifier(**model_kwargs)
+        else:
+            raise ValueError(f"model_type must be 'rf' or 'dt', got {model_type!r}")
+        self.model_type = model_type
+
+    def fit(self, X: np.ndarray, y: np.ndarray):
+        """
+        Train on pre-computed, pre-normalised feature matrix.
+
+        Parameters
+        ----------
+        X : ndarray, shape (n_samples, n_features) – already normalised
+        y : ndarray, shape (n_samples,) – binary float labels (0.0 / 1.0)
+
+        Returns
+        -------
+        pred_y : ndarray – training-set predictions
+        true_y : ndarray – same as input y (returned for API consistency)
+        """
+        self.model.fit(X, y)
+        pred_y = self.model.predict(X)
+        return pred_y, y
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        """Return binary predictions for pre-normalised feature matrix X."""
+        return self.model.predict(X)
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        """Return class-probability estimates (n_samples, 2)."""
+        return self.model.predict_proba(X)
 
 
 if __name__ == "__main__":

@@ -210,6 +210,7 @@ def evaluate(env, model, episodes, discriminator, args, mode="val"):
 
     print(args.exp_name + f" mode: {mode}")
     print(f"ASR: {ASR:.2f}%")
+    print(f"Completion: {completed:.2f}%")
     print(f"DO: {data_overhead_rate:.2f}%")
     print(f"TO: {time_overhead_rate:.2f}%")
     return ASR, completed, data_overhead_rate, time_overhead_rate

@@ -2,3 +2,5 @@
 slurm-script
 *.npy
 __pycache__
+venv
+renders/

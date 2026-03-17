@@ -1,0 +1,21 @@
+{
+    "stats_scaler": "data/preprocessed/iscx_stat_scaler.npy",
+    "train_dataset": {
+        "X": "data/preprocessed/iscx_clf_train_X.npy",
+        "y": "data/preprocessed/iscx_clf_train_y.npy"
+    },
+    "agent_train_dataset": {
+        "X": "data/preprocessed/iscx_agent_train_X.npy"
+    },
+    "val_dataset": {
+        "X": "data/preprocessed/iscx_val_X.npy",
+        "y": "data/preprocessed/iscx_val_y.npy"
+    },
+    "test_dataset": {
+        "X": "data/preprocessed/iscx_test_X.npy",
+        "y": "data/preprocessed/iscx_test_y.npy"
+    },
+    "MAX_UNIT": 1448,
+    "MAX_DELAY": 1.0,
+    "note": "VPN=0 (censored, to be disguised), NonVPN=1 (benign, to be mimicked). Matches Amoeba's Tor convention (Tor=0, benign=1). MAX_UNIT mirrors Amoeba's Tor default."
+}
