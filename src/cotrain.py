@@ -273,12 +273,13 @@ def evaluate_amoeba(env, ppo_model, discriminator, clf, num_episodes, device):
 # ---------------------------------------------------------------------------
 # Train a fresh Amoeba PPO model
 # ---------------------------------------------------------------------------
-def train_amoeba(discriminator, state_encoder, data_args, device, log_dir, round_idx):
+def train_amoeba(discriminator, state_encoder, data_args, device, log_dir, round_idx,
+                 agent_train_dataset=None):
     max_actions = (ADV_PKT_CLIP, ADV_IAT_CLIP)
     env_kwargs = dict(
         discriminator=discriminator,
         state_encoder=state_encoder,
-        train_dataset=data_args.agent_train_dataset,
+        train_dataset=agent_train_dataset if agent_train_dataset is not None else data_args.agent_train_dataset,
         val_dataset=data_args.val_dataset,
         test_dataset=data_args.test_dataset,
         device=device,
@@ -352,6 +353,17 @@ def main(args):
     )
     accumulated_dataset = AccumulatedAdvDataset(original_train_dataset.x, original_train_dataset.y)
     print(f"Original clf_train size: {len(original_train_dataset)}")
+
+    # Subset-training setup: keep full arrays for per-round subsampling
+    if args.subset_data:
+        original_x_full = list(original_train_dataset.x)
+        original_y_full = list(original_train_dataset.y)
+        agent_train_X_full = np.load(data_args.agent_train_dataset["X"], allow_pickle=True)
+        all_adv_flows = []  # accumulate across rounds; rebuilt into dataset each round
+        temp_dir = os.path.join(log_dir, "tmp_subset")
+        os.makedirs(temp_dir, exist_ok=True)
+        print(f"Subset-data mode ON  |  fractions: {args.data_start_fraction:.2f} → {args.data_end_fraction:.2f}")
+        print(f"Agent train pool size: {len(agent_train_X_full)}")
 
     test_dataset = VariableRecordDataset(
         data_args.test_dataset["X"], data_args.test_dataset["y"],
@@ -431,7 +443,35 @@ def main(args):
         print(f"  [Step 1] Collected {len(new_adv_flows)} successful adversarial flows.")
 
         # Step 2: Accumulate
-        accumulated_dataset.add_adv_flows(new_adv_flows, label=0)
+        if args.subset_data:
+            # Track all adv flows globally; rebuild dataset from scratch each round
+            all_adv_flows.extend(new_adv_flows)
+
+            # Linearly grow the fraction of original data used this round
+            fraction = args.data_start_fraction + (
+                (args.data_end_fraction - args.data_start_fraction) * round_idx / args.num_rounds
+            )
+            fraction = min(fraction, 1.0)
+            n_orig = len(original_x_full)
+            n_subset = max(1, int(n_orig * fraction))
+            subset_indices = np.random.choice(n_orig, n_subset, replace=False)
+            subset_x = [original_x_full[i] for i in subset_indices]
+            subset_y = [original_y_full[i] for i in subset_indices]
+            accumulated_dataset = AccumulatedAdvDataset(subset_x, subset_y)
+            accumulated_dataset.add_adv_flows(all_adv_flows, label=0)
+            print(f"  [Step 2] Subset fraction: {fraction:.2f}  |  orig subset: {n_subset}/{n_orig}  |  adv flows: {len(all_adv_flows)}  |  total: {len(accumulated_dataset)}")
+
+            # Subsample agent training data at the same fraction
+            n_agent = len(agent_train_X_full)
+            n_agent_subset = max(1, int(n_agent * fraction))
+            agent_indices = np.random.choice(n_agent, n_agent_subset, replace=False)
+            agent_subset_path = os.path.join(temp_dir, f"agent_train_round{round_idx}.npy")
+            np.save(agent_subset_path, agent_train_X_full[agent_indices])
+            round_agent_dataset = {"X": agent_subset_path}
+            print(f"  [Step 2] Agent train subset: {n_agent_subset}/{n_agent}  saved to {agent_subset_path}")
+        else:
+            accumulated_dataset.add_adv_flows(new_adv_flows, label=0)
+            round_agent_dataset = None
         print(f"  [Step 2] Accumulated clf_train size: {len(accumulated_dataset)}")
 
         # Step 3: Retrain classifier
@@ -454,7 +494,8 @@ def main(args):
         # Step 5: Retrain Amoeba from scratch
         print(f"  [Step 5] Retraining Amoeba from scratch ({TIMESTEPS_PER_ROUND} steps)...")
         ppo_model, new_eval_env = train_amoeba(
-            discriminator, state_encoder, data_args, device, log_dir, round_idx
+            discriminator, state_encoder, data_args, device, log_dir, round_idx,
+            agent_train_dataset=round_agent_dataset,
         )
         amoeba_save_path = model_save_dir + f"tor_{args.clf}_amoeba_round{round_idx}.zip"
         ppo_model.save(amoeba_save_path)
@@ -471,6 +512,7 @@ def main(args):
             "round": round_idx,
             "clf_train_size": len(accumulated_dataset),
             "new_adv_flows": len(new_adv_flows),
+            **({"data_fraction": fraction, "original_subset_size": n_subset} if args.subset_data else {}),
             "clf_f1": clf_f1, "clf_acc": clf_acc,
             "clf_recall_class0": clf_recall0, "clf_recall_class1": clf_recall1,
             "clf_precision_class0": clf_prec0, "clf_precision_class1": clf_prec1,
@@ -508,5 +550,8 @@ if __name__ == "__main__":
     parser.add_argument("--num_rounds",       type=int,  default=5,      help="Number of co-training rounds")
     parser.add_argument("--eval_episodes",    type=int,  default=500,    help="Episodes for Amoeba evaluation")
     parser.add_argument("--adv_gen_episodes", type=int,  default=1000,   help="Episodes for adversarial flow generation per round")
+    parser.add_argument("--subset_data",         action="store_true", help="Incrementally grow original training data fraction each round")
+    parser.add_argument("--data_start_fraction", type=float, default=0.2, help="Fraction of original data used in round 1 (subset_data mode)")
+    parser.add_argument("--data_end_fraction",   type=float, default=1.0, help="Fraction of original data used in final round (subset_data mode)")
     args = parser.parse_args()
     main(args)
